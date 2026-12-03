@@ -836,5 +836,6 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("Independent input for new connections (experimental)", "新しい接続で独立した入力を使用する（試験的）"),
         ("Independent input", "独立した入力"),
         ("Click an editable text field. Independent input supports text in compatible fields and skips unsupported keys.", "編集可能なテキスト欄をクリックしてください。対応する欄に文字を入力できます。非対応のキーは無視されます。"),
+        ("independent-input-tip", ""),
     ].iter().cloned().collect();
 }

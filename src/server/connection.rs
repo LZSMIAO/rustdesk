@@ -261,7 +261,9 @@ enum MessageInput {
     #[cfg(target_os = "macos")]
     ResetIndependentMouse,
     #[cfg(target_os = "macos")]
-    IndependentKey(KeyEvent, i32),
+    IndependentKey(KeyEvent, i32, bool),
+    #[cfg(target_os = "macos")]
+    ClearIndependentClipboard(i32),
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     Mouse(InputMouse),
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
@@ -1163,6 +1165,9 @@ impl Connection {
                                 msg = Arc::new(new_msg);
                             }
                         }
+                        #[cfg(target_os = "macos")]
+                        Some(message::Union::Clipboard(_) | message::Union::MultiClipboards(_) | message::Union::Cliprdr(_))
+                            if conn.independent_mouse => continue,
                         Some(message::Union::MultiClipboards(_multi_clipboards)) => {
                             #[cfg(not(target_os = "ios"))]
                             if let Some(msg_out) = crate::clipboard::get_msg_if_not_support_multi_clip(&conn.lr.version, &conn.lr.my_platform, _multi_clipboards) {
@@ -1321,8 +1326,10 @@ impl Connection {
                         }
                     }
                     #[cfg(target_os = "macos")]
-                    MessageInput::IndependentKey(event, id) => {
-                        if !independent_mouse::key(event, id) && !warned_about_independent_typing {
+                    MessageInput::ClearIndependentClipboard(id) => independent_mouse::clear_clipboard(id),
+                    #[cfg(target_os = "macos")]
+                    MessageInput::IndependentKey(event, id, clipboard) => {
+                        if !independent_mouse::key(event, id, clipboard) && !warned_about_independent_typing {
                             let mut msg = Message::new();
                             msg.set_message_box(MessageBox {
                                 msgtype: "nook-nocancel-hasclose".into(),
@@ -1494,6 +1501,15 @@ impl Connection {
         if self.independent_mouse && permission == Permission::Keyboard && !enabled {
             let _ = self.tx_input.send(MessageInput::ResetIndependentMouse);
         }
+        #[cfg(target_os = "macos")]
+        let enabled = if self.independent_mouse && permission == Permission::Clipboard {
+            if !enabled {
+                let _ = self.tx_input.send(MessageInput::ClearIndependentClipboard(self.inner.id()));
+            }
+            false // The peer must never start system clipboard synchronization for this session.
+        } else {
+            enabled
+        };
         let mut misc = Misc::new();
         misc.set_permission_info(PermissionInfo {
             permission: permission.into(),
@@ -2024,6 +2040,7 @@ impl Connection {
         if auth_conn_type == AuthConnType::Remote {
             self.independent_mouse = Config::get_option(keys::OPTION_ALLOW_INDEPENDENT_MICE) == "Y";
             if self.independent_mouse {
+                self.send_permission(Permission::Clipboard, false).await;
                 if !independent_mouse::available() {
                     self.send_login_error("Independent input is unavailable on this macOS version")
                         .await;
@@ -2485,6 +2502,10 @@ impl Connection {
     }
 
     fn clipboard_enabled(&self) -> bool {
+        #[cfg(target_os = "macos")]
+        if self.independent_mouse {
+            return false;
+        }
         self.clipboard && !self.disable_clipboard
     }
 
@@ -2627,7 +2648,7 @@ impl Connection {
         if self.independent_mouse {
             let _ = self
                 .tx_input
-                .send(MessageInput::IndependentKey(msg, self.inner.id()));
+                .send(MessageInput::IndependentKey(msg, self.inner.id(), self.clipboard));
             return;
         }
         // to-do: if is the legacy mode, and the key is function key "LockScreen".
@@ -3601,6 +3622,10 @@ impl Connection {
                 }
                 #[cfg(any(target_os = "windows", feature = "unix-file-copy-paste"))]
                 Some(message::Union::Cliprdr(clip)) => {
+                    #[cfg(target_os = "macos")]
+                    if self.independent_mouse {
+                        return true;
+                    }
                     if let Some(cliprdr::Union::Files(files)) = &clip.union {
                         self.post_file_audit(
                             FileAuditType::RemoteReceive,
@@ -6475,6 +6500,10 @@ impl Connection {
 
     #[cfg(feature = "unix-file-copy-paste")]
     async fn handle_file_clip(&mut self, clip: clipboard::ClipboardFile) {
+        #[cfg(target_os = "macos")]
+        if self.independent_mouse {
+            return;
+        }
         if !self.authorized {
             log::debug!("Discarding file clipboard message before authorization");
             return;
@@ -6508,6 +6537,10 @@ impl Connection {
     #[inline]
     #[cfg(feature = "unix-file-copy-paste")]
     fn try_empty_file_clipboard(&mut self) {
+        #[cfg(target_os = "macos")]
+        if !self.is_authed_remote_conn() || self.independent_mouse {
+            return;
+        }
         try_empty_clipboard_files(ClipboardSide::Host, self.inner.id());
     }
 

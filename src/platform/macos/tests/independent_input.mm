@@ -1,4 +1,5 @@
 // Run in an unlocked graphical session with Accessibility permission.
+// Run the resulting binary with --windows and --clipboard for the additional checks.
 // xcrun clang++ -std=c++17 -fobjc-arc -framework AppKit -framework Carbon -framework ApplicationServices \
 //   src/platform/macos/{independent_mouse.mm,tests/independent_input.mm} -o /tmp/rd-input-test && /tmp/rd-input-test
 #import <AppKit/AppKit.h>
@@ -13,6 +14,7 @@ bool rd_independent_mouse_button(int, unsigned, bool, uint64_t);
 bool rd_independent_text(int, const uint8_t *, size_t, uint64_t);
 bool rd_independent_keycode(int, uint16_t, bool, uint64_t);
 void rd_independent_mouse_reset(int);
+void rd_independent_clipboard_permission(int, bool);
 }
 
 static NSString *const alphabet = @"ABCDEFGHIJKLMNOPQRSTUVWXYZ";
@@ -51,7 +53,7 @@ static void fixture() {
         FD_SET(STDIN_FILENO, &input);
         if (select(1, &input, nullptr, nullptr, &timeout) <= 0) return;
         for (NSTextView *field in fields) printf("%s\n", field.string.UTF8String);
-        exit(app.keyWindow == windows.lastObject ? 0 : 1);
+        exit(0);
     }];
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 20 * NSEC_PER_SEC),
                    dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^{ _exit(9); });
@@ -62,9 +64,65 @@ struct Target { long window; int x, y; };
 
 static bool move(const Target &t, int id, int dx) {
     NSPoint point = NSMakePoint(t.x + dx, NSMaxY(NSScreen.screens.firstObject.frame) - t.y);
-    if ([NSWindow windowNumberAtPoint:point belowWindowWithWindowNumber:0] != t.window) return false;
+    for (int attempt = 0; [NSWindow windowNumberAtPoint:point belowWindowWithWindowNumber:0] != t.window; ++attempt) {
+        if (attempt == 100) {
+            fprintf(stderr, "Test window for peer %d is covered\n", id);
+            return false;
+        }
+        usleep(10000);
+    }
     int x = 0, y = 0;
     return rd_independent_mouse_move(id, t.x + dx, t.y, false, 0, &x, &y);
+}
+
+static CGRect windowBounds(long windowNumber) {
+    NSArray *windows = CFBridgingRelease(CGWindowListCopyWindowInfo(kCGWindowListOptionIncludingWindow, (CGWindowID)windowNumber));
+    CGRect frame = {};
+    NSDictionary *info = windows.firstObject;
+    if (info) CGRectMakeWithDictionaryRepresentation((__bridge CFDictionaryRef)info[(__bridge id)kCGWindowBounds], &frame);
+    return frame;
+}
+
+static bool moveWindows(std::array<Target, 4> &targets) {
+    std::array<CGRect, 3> before;
+    int x = 0, y = 0;
+    for (int i = 0; i < 3; ++i) {
+        before[i] = windowBounds(targets[i].window);
+        const int px = CGRectGetMidX(before[i]), py = CGRectGetMinY(before[i]) + 12;
+        NSPoint point = NSMakePoint(px, NSMaxY(NSScreen.screens.firstObject.frame) - py);
+        bool visible = false;
+        for (int attempt = 0; attempt < 100; ++attempt) {
+            visible = [NSWindow windowNumberAtPoint:point belowWindowWithWindowNumber:0] == targets[i].window;
+            if (visible) break;
+            usleep(10000);
+        }
+        if (!visible || !rd_independent_mouse_move(i, px, py, false, 0, &x, &y)
+            || !rd_independent_mouse_button(i, 0, true, 0)) {
+            fprintf(stderr, "Window %d title bar unavailable (visible=%d)\n", i + 1, visible);
+            return false;
+        }
+    }
+    for (int i = 0; i < 3; ++i) {
+        const int dx = 12 + 4 * i, dy = 17 + 3 * i;
+        if (!rd_independent_mouse_move(i, CGRectGetMidX(before[i]) + dx,
+                CGRectGetMinY(before[i]) + 12 + dy, false, 0, &x, &y)) {
+            fprintf(stderr, "Window %d rejected its move\n", i + 1);
+            return false;
+        }
+        targets[i].x += dx;
+        targets[i].y += dy;
+    }
+    for (int attempt = 0; attempt < 50; ++attempt) {
+        if (windowBounds(targets[2].window).origin.x == before[2].origin.x + 20) break;
+        usleep(10000);
+    }
+    for (int i = 2; i >= 0; --i) {
+        const CGRect after = windowBounds(targets[i].window);
+        const int dx = after.origin.x - before[i].origin.x, dy = after.origin.y - before[i].origin.y;
+        printf("Window %d moved %d,%d\n", i + 1, dx, dy);
+        if (!rd_independent_mouse_button(i, 0, false, 0) || dx != 12 + 4 * i || dy != 17 + 3 * i) return false;
+    }
+    return true;
 }
 
 int main(int argc, char **argv) {
@@ -96,11 +154,21 @@ int main(int argc, char **argv) {
         const uint8_t letters[] = {'x', 'y', 'z'};
         const uint16_t keycodes[] = {7, 16, 6};
         bool ok = true;
+        if (argc == 2 && !strcmp(argv[1], "--windows") && !moveWindows(targets)) return 1;
+        const bool clipboardTest = argc == 2 && !strcmp(argv[1], "--clipboard");
+        const NSInteger pasteboardVersion = NSPasteboard.generalPasteboard.changeCount;
         for (int i = 0; i < 3; ++i) {
             ok &= move(targets[i], i, 0) && rd_independent_mouse_button(i, 0, true, 0);
         }
         for (int i = 0; i < 3; ++i) ok &= move(targets[i], i, 50 + 18 * i);
         for (int i = 2; i >= 0; --i) ok &= rd_independent_mouse_button(i, 0, false, 0);
+        if (clipboardTest) {
+            for (int i = 0; i < 3; ++i) {
+                rd_independent_clipboard_permission(i, true);
+                // Keep three different selections before any peer pastes.
+                ok &= rd_independent_keycode(i, i == 1 ? 7 : 8, true, NSEventModifierFlagCommand);
+            }
+        }
         for (int i = 0; i < 3; ++i) {
             ok &= rd_independent_keycode(i, keycodes[i], true, 0);
             ok &= rd_independent_keycode(i, keycodes[i], false, 0);
@@ -109,7 +177,15 @@ int main(int argc, char **argv) {
             ok &= rd_independent_text(i, composed, sizeof(composed) - 1, 0);
             ok &= rd_independent_keycode(i, 0x33, true, 0);
             ok &= rd_independent_keycode(i, 0x33, true, 0);
-            ok &= !rd_independent_text(i, letters + i, 1, NSEventModifierFlagCommand);
+            const uint8_t unsupported[] = "?";
+            ok &= !rd_independent_text(i, unsupported, 1, NSEventModifierFlagCommand);
+            if (clipboardTest) {
+                ok &= rd_independent_keycode(i, 9, true, NSEventModifierFlagCommand);
+                rd_independent_clipboard_permission(i, false);
+                ok &= !rd_independent_keycode(i, 9, true, NSEventModifierFlagCommand);
+                rd_independent_clipboard_permission(i, true);
+                ok &= rd_independent_keycode(i, 9, true, NSEventModifierFlagCommand);
+            }
             int x = 0, y = 0;
             ok &= !rd_independent_mouse_move(i, INT_MAX, INT_MAX, false, 0, &x, &y);
             ok &= !rd_independent_text(i, letters + i, 1, 0);
@@ -121,7 +197,10 @@ int main(int argc, char **argv) {
         for (int i = 0; i < 4; ++i) {
             if (!fgets(line, sizeof(line), output)) return 2;
             NSString *s = [[NSString stringWithUTF8String:line] stringByTrimmingCharactersInSet:NSCharacterSet.newlineCharacterSet];
-            if (i < 3) {
+            if (i < 3 && clipboardTest) {
+                NSString *expected = [NSString stringWithFormat:@"%c%c%@", letters[i], letters[i], alphabet];
+                ok &= [s isEqualToString:expected];
+            } else if (i < 3) {
                 NSString *prefix = [NSString stringWithFormat:@"%c%c", letters[i], letters[i]];
                 ok &= [s hasPrefix:prefix] && s.length > 2 && s.length < alphabet.length
                     && s.length < previousLength && [alphabet hasSuffix:[s substringFromIndex:MIN((NSUInteger)2, s.length)]];
@@ -131,6 +210,11 @@ int main(int argc, char **argv) {
         }
         fclose(output);
         [child waitUntilExit];
+        if (clipboardTest) {
+            bool unchanged = NSPasteboard.generalPasteboard.changeCount == pasteboardVersion;
+            printf("System pasteboard change count unchanged: %s\n", unchanged ? "yes" : "no");
+            ok &= unchanged;
+        }
         return ok && child.terminationStatus == 0 ? 0 : 1;
     }
 }

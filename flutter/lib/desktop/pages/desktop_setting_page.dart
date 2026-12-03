@@ -1264,6 +1264,7 @@ class _SafetyState extends State<_Safety> with AutomaticKeepAliveClientMixin {
                   context,
                   'Independent input for new connections (experimental)',
                   kOptionAllowIndependentMice,
+                  trailing: const InfoTooltipIcon(tipKey: 'independent-input-tip'),
                   enabled: enabled && mode != _AccessMode.view),
             if (isWindows)
               _OptionCheckBox(

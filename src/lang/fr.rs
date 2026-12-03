@@ -836,5 +836,6 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("Independent input for new connections (experimental)", "Saisie indépendante pour les nouvelles connexions (expérimental)"),
         ("Independent input", "Saisie indépendante"),
         ("Click an editable text field. Independent input supports text in compatible fields and skips unsupported keys.", "Cliquez sur un champ de texte modifiable. La saisie fonctionne dans les champs compatibles. Les touches non prises en charge sont ignorées."),
+        ("independent-input-tip", ""),
     ].iter().cloned().collect();
 }

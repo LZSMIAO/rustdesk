@@ -836,5 +836,6 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("Independent input for new connections (experimental)", "为新连接启用独立输入（实验性）"),
         ("Independent input", "独立输入"),
         ("Click an editable text field. Independent input supports text in compatible fields and skips unsupported keys.", "请点击可编辑的文本框。独立输入支持兼容文本框中的文字，并会忽略不支持的按键。"),
+        ("independent-input-tip", "每条连接可在兼容文本框中使用自己的文本剪贴板。按 Command+C、X 或 V 复制、剪切或粘贴。可以拖动标题栏移动兼容窗口，或在文本框内拖动选择文字。此模式不支持原生文件拖放。"),
     ].iter().cloned().collect();
 }

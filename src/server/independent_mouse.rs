@@ -20,6 +20,7 @@ extern "C" {
     fn rd_independent_mouse_button(conn: i32, button: u32, down: bool, flags: u64) -> bool;
     fn rd_independent_mouse_scroll(conn: i32, dx: i32, dy: i32, pixels: bool, flags: u64);
     fn rd_independent_mouse_reset(conn: i32);
+    fn rd_independent_clipboard_permission(conn: i32, allowed: bool);
     fn rd_independent_text(conn: i32, bytes: *const u8, length: usize, flags: u64) -> bool;
     fn rd_independent_keycode(conn: i32, code: u16, down: bool, flags: u64) -> bool;
 }
@@ -123,9 +124,14 @@ pub(super) fn handle(event: MouseEvent, conn: i32, name: String, color: u32) {
 
 // Run on the same queue as clicks and disconnects. The worker receives one status so it can
 // inform the controller if its selected control cannot accept independent typing.
-pub(super) fn key(event: KeyEvent, conn: i32) -> bool {
+pub(super) fn clear_clipboard(conn: i32) {
+    Queue::main().exec_async(move || unsafe { rd_independent_clipboard_permission(conn, false) });
+}
+
+pub(super) fn key(event: KeyEvent, conn: i32, clipboard: bool) -> bool {
     Queue::main().exec_sync(move || {
         use key_event::Union;
+        unsafe { rd_independent_clipboard_permission(conn, clipboard) };
         let flags = quartz_flags(&event.modifiers);
         let text = |s: &str| unsafe { rd_independent_text(conn, s.as_ptr(), s.len(), flags) };
         let scalar = |n: u32| char::from_u32(n).is_some_and(|c| text(c.encode_utf8(&mut [0; 4])));
