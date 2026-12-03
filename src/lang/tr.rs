@@ -833,5 +833,8 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("Keyboard mode", "Klavye modu"),
         ("Enable Unicode input", "Unicode girişini etkinleştir"),
         ("unicode-input-tip", "KeePassXC Auto-Type gibi araçların gönderdiği Unicode metnini yakalar. Giriş kaynağı 1 gerektirir."),
+        ("Independent input for new connections (experimental)", ""),
+        ("Independent input", ""),
+        ("Click an editable text field. Independent input supports text in compatible fields and skips unsupported keys.", ""),
     ].iter().cloned().collect();
 }

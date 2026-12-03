@@ -248,6 +248,8 @@ pub struct ConnInner {
 
 struct InputMouse {
     msg: MouseEvent,
+    #[cfg(target_os = "macos")]
+    independent: bool,
     conn_id: i32,
     username: String,
     argb: u32,
@@ -256,6 +258,10 @@ struct InputMouse {
 }
 
 enum MessageInput {
+    #[cfg(target_os = "macos")]
+    ResetIndependentMouse,
+    #[cfg(target_os = "macos")]
+    IndependentKey(KeyEvent, i32),
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     Mouse(InputMouse),
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
@@ -403,6 +409,8 @@ pub struct Connection {
     // by peer
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     show_my_cursor: bool,
+    #[cfg(target_os = "macos")]
+    independent_mouse: bool,
     // by peer
     disable_clipboard: bool,
     // by peer
@@ -624,6 +632,8 @@ impl Connection {
             disable_keyboard: false,
             #[cfg(not(any(target_os = "android", target_os = "ios")))]
             show_my_cursor: false,
+            #[cfg(target_os = "macos")]
+            independent_mouse: false,
             tx_input,
             video_ack_required: false,
             server_audit_conn: "".to_owned(),
@@ -1137,6 +1147,11 @@ impl Connection {
                             conn.retina.set_displays(&_pi.displays);
                         }
                         Some(message::Union::CursorPosition(pos)) => {
+                            // A stock controller interprets a system cursor update as losing mouse control.
+                            #[cfg(target_os = "macos")]
+                            if conn.independent_mouse && conn.peer_keyboard_enabled() {
+                                continue;
+                            }
                             #[cfg(not(any(target_os = "android", target_os = "ios")))]
                             {
                                 if conn.follow_remote_cursor {
@@ -1287,17 +1302,54 @@ impl Connection {
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     fn handle_input(receiver: std_mpsc::Receiver<MessageInput>, tx: Sender) {
         let mut block_input_mode = false;
+        #[cfg(target_os = "macos")]
+        let mut independent_conn = None;
+        #[cfg(target_os = "macos")]
+        let mut warned_about_independent_typing = false;
         #[cfg(any(target_os = "windows", target_os = "macos"))]
         {
             rdev::set_mouse_extra_info(enigo::ENIGO_INPUT_EXTRA_VALUE);
             rdev::set_keyboard_extra_info(enigo::ENIGO_INPUT_EXTRA_VALUE);
         }
-        #[cfg(target_os = "macos")]
-        reset_input_ondisconn();
         loop {
             match receiver.recv_timeout(std::time::Duration::from_millis(500)) {
                 Ok(v) => match v {
+                    #[cfg(target_os = "macos")]
+                    MessageInput::ResetIndependentMouse => {
+                        if let Some(id) = independent_conn.take() {
+                            independent_mouse::reset(id);
+                        }
+                    }
+                    #[cfg(target_os = "macos")]
+                    MessageInput::IndependentKey(event, id) => {
+                        if !independent_mouse::key(event, id) && !warned_about_independent_typing {
+                            let mut msg = Message::new();
+                            msg.set_message_box(MessageBox {
+                                msgtype: "nook-nocancel-hasclose".into(),
+                                title: "Independent input".into(),
+                                text: "Click an editable text field. Independent input supports text in compatible fields and skips unsupported keys.".into(),
+                                ..Default::default()
+                            });
+                            let _ = tx.send((Instant::now(), Arc::new(msg)));
+                            warned_about_independent_typing = true;
+                        }
+                    }
                     MessageInput::Mouse(mouse_input) => {
+                        #[cfg(target_os = "macos")]
+                        if mouse_input.independent && mouse_input.simulate {
+                            let id = mouse_input.conn_id;
+                            if independent_conn.is_none() {
+                                independent_conn = Some(id);
+                                independent_mouse::start(id);
+                            }
+                            independent_mouse::handle(
+                                mouse_input.msg,
+                                id,
+                                mouse_input.username,
+                                mouse_input.argb,
+                            );
+                            continue;
+                        }
                         handle_mouse(
                             &mouse_input.msg,
                             mouse_input.conn_id,
@@ -1360,6 +1412,10 @@ impl Connection {
         }
         #[cfg(target_os = "linux")]
         clear_remapped_keycode();
+        #[cfg(target_os = "macos")]
+        if let Some(id) = independent_conn {
+            independent_mouse::reset(id);
+        }
         log::debug!("Input thread exited");
     }
 
@@ -1434,6 +1490,10 @@ impl Connection {
     }
 
     async fn send_permission(&mut self, permission: Permission, enabled: bool) {
+        #[cfg(target_os = "macos")]
+        if self.independent_mouse && permission == Permission::Keyboard && !enabled {
+            let _ = self.tx_input.send(MessageInput::ResetIndependentMouse);
+        }
         let mut misc = Misc::new();
         misc.set_permission_info(PermissionInfo {
             permission: permission.into(),
@@ -1960,6 +2020,19 @@ impl Connection {
         } else {
             (0, AuthConnType::Remote)
         };
+        #[cfg(target_os = "macos")]
+        if auth_conn_type == AuthConnType::Remote {
+            self.independent_mouse = Config::get_option(keys::OPTION_ALLOW_INDEPENDENT_MICE) == "Y";
+            if self.independent_mouse {
+                if !independent_mouse::available() {
+                    self.send_login_error("Independent input is unavailable on this macOS version")
+                        .await;
+                    return false;
+                }
+            } else {
+                reset_input_ondisconn();
+            }
+        }
         self.authed_conn_id = Some(self::raii::AuthedConnID::new(
             self.inner.id(),
             auth_conn_type,
@@ -2524,6 +2597,8 @@ impl Connection {
         self.tx_input
             .send(MessageInput::Mouse(InputMouse {
                 msg,
+                #[cfg(target_os = "macos")]
+                independent: self.independent_mouse,
                 conn_id,
                 username,
                 argb,
@@ -2536,6 +2611,10 @@ impl Connection {
     #[inline]
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     fn input_pointer(&self, msg: PointerDeviceEvent, conn_id: i32) {
+        #[cfg(target_os = "macos")]
+        if self.independent_mouse {
+            return; // Touch gestures are translated to global input by the shared pointer backend.
+        }
         self.tx_input
             .send(MessageInput::Pointer((msg, conn_id)))
             .ok();
@@ -2544,6 +2623,13 @@ impl Connection {
     #[inline]
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     fn input_key(&self, msg: KeyEvent, press: bool) {
+        #[cfg(target_os = "macos")]
+        if self.independent_mouse {
+            let _ = self
+                .tx_input
+                .send(MessageInput::IndependentKey(msg, self.inner.id()));
+            return;
+        }
         // to-do: if is the legacy mode, and the key is function key "LockScreen".
         // Switch to the primary display.
         self.tx_input.send(MessageInput::Key((msg, press))).ok();
@@ -3468,6 +3554,10 @@ impl Connection {
                 }
                 #[cfg(any(target_os = "windows", target_os = "macos"))]
                 Some(message::Union::OsLogin(login)) => {
+                    #[cfg(target_os = "macos")]
+                    if self.independent_mouse {
+                        return true;
+                    }
                     if self.peer_keyboard_enabled() {
                         self.type_auto_login_password(login.password).await;
                     }
@@ -5127,6 +5217,10 @@ impl Connection {
         if let Ok(q) = o.disable_keyboard.enum_value() {
             if q != BoolOption::NotSet {
                 self.disable_keyboard = q == BoolOption::Yes;
+                #[cfg(target_os = "macos")]
+                if self.independent_mouse && self.disable_keyboard {
+                    let _ = self.tx_input.send(MessageInput::ResetIndependentMouse);
+                }
                 if let Some(s) = self.server.upgrade() {
                     s.write().unwrap().subscribe(
                         super::clipboard_service::NAME,
@@ -5166,7 +5260,10 @@ impl Connection {
             }
         }
         if let Ok(q) = o.block_input.enum_value() {
-            if self.keyboard && self.block_input {
+            let allow_block = self.keyboard && self.block_input;
+            #[cfg(target_os = "macos")]
+            let allow_block = allow_block && !self.independent_mouse;
+            if allow_block {
                 match q {
                     BoolOption::Yes => {
                         self.tx_input.send(MessageInput::BlockOn).ok();

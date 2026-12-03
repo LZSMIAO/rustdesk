@@ -1259,6 +1259,12 @@ class _SafetyState extends State<_Safety> with AutomaticKeepAliveClientMixin {
             _OptionCheckBox(
                 context, 'Enable keyboard/mouse', kOptionEnableKeyboard,
                 enabled: enabled, fakeValue: fakeValue),
+            if (isMacOS)
+              _OptionCheckBox(
+                  context,
+                  'Independent input for new connections (experimental)',
+                  kOptionAllowIndependentMice,
+                  enabled: enabled && mode != _AccessMode.view),
             if (isWindows)
               _OptionCheckBox(
                   context, 'Enable remote printer', kOptionEnableRemotePrinter,

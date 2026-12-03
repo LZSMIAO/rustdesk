@@ -25,6 +25,14 @@ fn build_mac() {
     }
     b.flag("-std=c++17").file(file).compile("macos");
     println!("cargo:rerun-if-changed={}", file);
+    let mouse = "src/platform/macos/independent_mouse.mm";
+    cc::Build::new()
+        .cpp(true)
+        .std("c++17")
+        .flag("-fobjc-arc")
+        .file(mouse)
+        .compile("independent_mouse");
+    println!("cargo:rerun-if-changed={mouse}");
 }
 
 #[cfg(all(windows, feature = "inline"))]

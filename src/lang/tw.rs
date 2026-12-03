@@ -833,5 +833,8 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("Keyboard mode", "鍵盤模式"),
         ("Enable Unicode input", "啟用 Unicode 輸入"),
         ("unicode-input-tip", "擷取 KeePassXC 自動輸入等工具傳送的 Unicode 文字。需要使用輸入來源 1。"),
+        ("Independent input for new connections (experimental)", "為新連線啟用獨立輸入（實驗性）"),
+        ("Independent input", "獨立輸入"),
+        ("Click an editable text field. Independent input supports text in compatible fields and skips unsupported keys.", "請點選可編輯的文字欄位。獨立輸入支援相容欄位中的文字，並會略過不支援的按鍵。"),
     ].iter().cloned().collect();
 }
