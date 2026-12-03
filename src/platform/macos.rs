@@ -55,6 +55,14 @@ static PRIVILEGES_SCRIPTS_DIR: Dir =
 static mut LATEST_SEED: i32 = 0;
 const UPDATE_CLEANUP_FAILED_AFTER_COMMIT: &str = "UPDATE_CLEANUP_FAILED_AFTER_COMMIT";
 const UPDATE_DMG_FALLBACK: &str = "UPDATE_DMG_FALLBACK";
+const UPDATE_SIGNING_CHECK: &str = include_str!("../../res/update/check_macos_update_identity.sh");
+
+fn with_update_signing_check(script: &str) -> String {
+    // The AppleScript quotes this literal for sh. Its contents come from this build.
+    let literal = UPDATE_SIGNING_CHECK.replace('\\', "\\\\").replace('"', "\\\"");
+    script.replace("@UPDATE_SIGNING_CHECK@", &literal)
+}
+
 // `kill -9` may not work without administrator privileges.
 // App-only update transaction used when launchd jobs are absent or intentionally stopped.
 // Keep its verification, staging, bundle rollback, and cleanup aligned with update.scpt.
@@ -83,6 +91,7 @@ const PRIVILEGED_UPDATE_BODY: &str = r#"
 	    end if
 
 	    set check_source to "if [ -n " & expected_sha256_q & " ]; then test -f " & source_path_q & "; else test -d " & source_path_q & "; fi;"
+	    set check_signer to "if [ -e " & app_bundle_q & " ]; then /bin/sh -c " & quoted form of "@UPDATE_SIGNING_CHECK@" & " check-signing " & app_bundle_q & " \"$verified_app\"; fi;"
 	    set kill_others to "pids=$(pgrep -x '" & app_name & "' | grep -vx " & cur_pid & " || true); if [ -n \"$pids\" ]; then echo \"$pids\" | xargs kill -9 || true; fi;"
 	    -- Rehash the root-owned copy in a clean environment before staging bytes.
 	    set prepare_verified to "verified_dir=$(/usr/bin/mktemp -d /tmp/.rustdeskupdate-verified.XXXXXX); /bin/chmod 0700 \"$verified_dir\"; verified_app=\"$verified_dir/" & app_name & ".app\"; dmg_attached=0; if [ -n " & expected_sha256_q & " ]; then verified_dmg=\"$verified_dir/update.dmg\"; /bin/cp " & source_path_q & " \"$verified_dmg\"; /usr/sbin/chown root:wheel \"$verified_dmg\"; /bin/chmod 0400 \"$verified_dmg\"; actual_sha256=$(/usr/bin/env -i /usr/bin/shasum -a 256 \"$verified_dmg\"); actual_sha256=${actual_sha256%% *}; if [ \"$actual_sha256\" != " & expected_sha256_q & " ]; then echo 'Update DMG SHA256 mismatch' >&2; exit 1; fi; dmg_mount=\"$verified_dir/mount\"; /bin/mkdir \"$dmg_mount\"; dmg_attached=1; " & attach_dmg & "; /usr/bin/ditto \"$dmg_mount/" & app_name & ".app\" \"$verified_app\"; " & detach_dmg & "; dmg_attached=0; /bin/rm -f \"$verified_dmg\"; else /usr/bin/ditto " & source_path_q & " \"$verified_app\"; fi; /usr/sbin/chown -R root:wheel \"$verified_app\"; /bin/chmod -R go-w \"$verified_app\";"
@@ -99,7 +108,7 @@ const PRIVILEGED_UPDATE_BODY: &str = r#"
 	    set rollback_update to "status=$?; trap - EXIT; set +e; cleanup_status=0; if [ \"${transaction_started:-0}\" -eq 1 ] && [ \"${transaction_committed:-0}\" -ne 1 ]; then rollback_status=0;" & rollback_bundle & "if [ \"$rollback_status\" -ne 0 ]; then status=1; fi; fi; if [ \"${rollback_status:-0}\" -eq 0 ]; then " & cleanup_verified & "fi; if [ \"$cleanup_status\" -ne 0 ] && [ \"${transaction_committed:-0}\" -ne 1 ]; then status=1; elif [ \"$cleanup_status\" -ne 0 ]; then echo 'UPDATE_CLEANUP_FAILED_AFTER_COMMIT'; fi; exit \"$status\";"
 	    set commit_update to "transaction_committed=1; if ! rm -rf \"$old_bundle\"; then echo 'UPDATE_CLEANUP_FAILED_AFTER_COMMIT'; fi;"
 	    set copy_files to prepare_swap_paths & cleanup_swap_paths & stage_bundle & protect_staged_bundle & "transaction_started=1;" & move_current_bundle & install_staged_bundle & restore_installed_owner & commit_update
-	    set sh to "set -e; transaction_started=0; transaction_committed=0; bundle_backed_up=0; bundle_swapped=0; trap " & quoted form of rollback_update & " EXIT;" & check_source & prepare_verified & validate_verified_app & kill_others & copy_files
+	    set sh to "set -e; transaction_started=0; transaction_committed=0; bundle_backed_up=0; bundle_swapped=0; trap " & quoted form of rollback_update & " EXIT;" & check_source & prepare_verified & validate_verified_app & check_signer & kill_others & copy_files
 
 	    do shell script sh with prompt app_name & " wants to update itself" with administrator privileges
 	end run
@@ -354,7 +363,7 @@ fn update_daemon_agent(agent_plist_file: String, update_source: UpdateSource) ->
         let mut binding = std::process::Command::new("osascript");
         let cmd = binding
             .arg("-e")
-            .arg(update_script_body)
+            .arg(with_update_signing_check(&update_script_body))
             .arg(&get_active_username())
             .arg(&current_pid)
             .arg(update_source_path)
@@ -1020,7 +1029,7 @@ fn update_me_from_source(update_source: UpdateSource) -> ResultType<()> {
             .ok_or_else(|| anyhow!("client bundle identifier is missing"))?;
         let output = Command::new("osascript")
             .arg("-e")
-            .arg(PRIVILEGED_UPDATE_BODY)
+            .arg(with_update_signing_check(PRIVILEGED_UPDATE_BODY))
             .arg(app_name.to_string())
             .arg(std::process::id().to_string())
             .arg(update_source_path)
@@ -1281,6 +1290,17 @@ pub fn update_from_dmg_as_root(dmg_path: &str, expected_version: &str) -> Result
     // must not be allowed to replace the installed application.
     let info_plist = format!("{}/Contents/Info.plist", src_app);
     let staged_version_result = (|| -> ResultType<String> {
+        let signing = Command::new("/bin/sh")
+            .args(["-c", UPDATE_SIGNING_CHECK, "check-signing"])
+            .arg(&app_bundle)
+            .arg(&src_app)
+            .output()?;
+        if !signing.status.success() {
+            bail!(
+                "[root-update] {}",
+                String::from_utf8_lossy(&signing.stderr).trim()
+            );
+        }
         let output = Command::new("/usr/libexec/PlistBuddy")
             .args(["-c", "Print :CFBundleShortVersionString", &info_plist])
             .output()?;

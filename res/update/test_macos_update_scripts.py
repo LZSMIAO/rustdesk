@@ -1,4 +1,5 @@
 import plistlib
+import shutil
 import socket
 import subprocess
 import sys
@@ -28,6 +29,43 @@ def write_bundle_id(app, bundle_id):
 
 
 class MacosUpdateScriptTests(unittest.TestCase):
+    @unittest.skipUnless(sys.platform == "darwin", "requires macOS code signing")
+    def test_overwrite_checks_the_screen_recording_identity(self):
+        check = (REPOSITORY_ROOT / "res/update/check_macos_update_identity.sh").read_text()
+        literal = check.replace("\\", "\\\\").replace('"', '\\"')
+        with tempfile.TemporaryDirectory() as directory:
+            apps = []
+            for version in ("1", "2"):
+                app = Path(directory) / version / "Test App.app"
+                binary = app / "Contents/MacOS/Test"
+                binary.parent.mkdir(parents=True)
+                shutil.copy("/usr/bin/true", binary)
+                (app / "Contents/Info.plist").write_bytes(plistlib.dumps({
+                    "CFBundleIdentifier": "test.rustdesk.signing",
+                    "CFBundleExecutable": "Test", "CFBundlePackageType": "APPL",
+                    "CFBundleVersion": version,
+                }))
+                subprocess.run(["/usr/bin/codesign", "--force", "--sign", "-", str(app)],
+                               check=True, capture_output=True)
+                apps.append(app)
+            for name, source in (("manual", MANUAL_SCRIPT), ("daemon", DAEMON_SCRIPT)):
+                validation = next(line for line in source.splitlines() if "set check_signer to" in line)
+                script = "\n".join(["on run {app_bundle}", "set app_bundle_q to quoted form of app_bundle",
+                                    validation, "return check_signer", "end run"])
+                command = subprocess.check_output(
+                    ["osascript", "-e", script.replace("@UPDATE_SIGNING_CHECK@", literal), str(apps[0])],
+                    text=True, timeout=10)
+                for candidate in apps:
+                    with self.subTest(path=name, candidate=candidate):
+                        result = subprocess.run(
+                            ["/bin/sh", "-c", 'set -e; verified_app="$1"; ' + command,
+                             "update-test", str(candidate)], capture_output=True, text=True, timeout=15)
+                        if candidate == apps[0]:
+                            self.assertEqual(result.returncode, 0, result.stderr)
+                        else:
+                            self.assertNotEqual(result.returncode, 0)
+                            self.assertIn("Screen Recording", result.stderr)
+
     @unittest.skipUnless(sys.platform == "darwin", "requires macOS AppleScript")
     def test_daemon_update_rejects_stale_ipc_sockets(self):
         with tempfile.TemporaryDirectory(dir="/tmp") as directory:

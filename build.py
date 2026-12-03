@@ -844,6 +844,22 @@ def build_flutter_dmg(version, features):
     system2(
         f'FLUTTER_XCODE_ARCHS={mac_arch} FLUTTER_XCODE_ONLY_ACTIVE_ARCH=YES flutter build macos --release')
     system2('cp -rf ../target/release/service ./build/macos/Build/Products/Release/RustDesk.app/Contents/MacOS/')
+    # Sign after copying the last nested executable. Keep the identity in this checkout.
+    identity = os.environ.get('RUSTDESK_MACOS_SIGNING_IDENTITY') or None
+    if identity is None and os.path.exists(os.path.join(REPO_ROOT, '.git')):
+        configured = subprocess.run(
+            ['git', 'config', '--local', '--get', 'rustdesk.macosSigningIdentity'],
+            cwd=REPO_ROOT, stdout=subprocess.PIPE, universal_newlines=True)
+        if configured.returncode not in (0, 1):
+            configured.check_returncode()
+        identity = configured.stdout.strip() if configured.returncode == 0 else None
+    if identity is not None:
+        if identity in ('', '-'):
+            raise SystemExit('A persistent code signing identity is required for local update builds.')
+        subprocess.check_call([
+            '/bin/bash', os.path.join(REPO_ROOT, '.github/scripts/sign-macos-app.sh'),
+            os.path.join(flutter_build_dir, 'RustDesk.app'), identity, 'macos/Runner/Release.entitlements',
+        ])
     '''
     system2(
         "create-dmg --volname \"RustDesk Installer\" --window-pos 200 120 --window-size 800 400 --icon-size 100 --app-drop-link 600 185 --icon RustDesk.app 200 190 --hide-extension RustDesk.app rustdesk.dmg ./build/macos/Build/Products/Release/RustDesk.app")

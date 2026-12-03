@@ -34,6 +34,10 @@ workspace member. `base::config::keys` re-exports the handful of keys
   - Mobile: `flutter/lib/mobile/`
   - Shared: `flutter/lib/common/` and `flutter/lib/models/`
 
+## Local macOS updates
+
+For repeat installs of this fork, configure the checkout once with `git config --local rustdesk.macosSigningIdentity '<Keychain signing identity>'`. The macOS Flutter build signs the completed app with this identity. Before replacing an existing app manually, run `sh res/update/check_macos_update_identity.sh /Applications/RustDesk.app '/path/to/new/RustDesk.app'`. Proceed with an ordinary overwrite only when the check succeeds. For an intentional first migration from ad hoc to a certificate, explain that macOS needs a fresh Screen Recording grant and arrange that migration with the user.
+
 ## Rust Rules
 
 * Avoid `unwrap()` / `expect()` in production code.
