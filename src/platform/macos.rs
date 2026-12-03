@@ -666,17 +666,25 @@ pub fn reset_input_cache() {
 }
 
 pub fn get_cursor_data(hcursor: u64) -> ResultType<CursorData> {
-    autoreleasepool(|| unsafe_get_cursor_data(hcursor))
+    autoreleasepool(|| unsafe {
+        let cursor: id = msg_send![class!(NSCursor), currentSystemCursor];
+        cursor_image_data(cursor, hcursor)
+    })
 }
 
 // https://github.com/stweil/OSXvnc/blob/master/OSXvnc-server/mousecursor.c
-fn unsafe_get_cursor_data(hcursor: u64) -> ResultType<CursorData> {
+pub fn independent_cursor_data(text: bool) -> ResultType<CursorData> {
+    autoreleasepool(|| unsafe {
+        let cursor: id = if text { msg_send![class!(NSCursor), IBeamCursor] }
+                         else { msg_send![class!(NSCursor), arrowCursor] };
+        cursor_image_data(cursor, 0)
+    })
+}
+
+fn cursor_image_data(c: id, hcursor: u64) -> ResultType<CursorData> {
     unsafe {
-        // The cursor shown is captured even if it changed after get_cursor read the seed: the
-        // content names the shape, and that change moved the seed on, so the next poll captures it.
-        let c: id = msg_send![class!(NSCursor), currentSystemCursor];
         if c == nil {
-            bail!("Failed to call [NSCursor currentSystemCursor]");
+            bail!("No cursor image available");
         }
         let hotspot: NSPoint = msg_send![c, hotSpot];
         let img: id = msg_send![c, image];

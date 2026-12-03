@@ -1,13 +1,61 @@
-use crate::{
-    input::*,
-    whiteboard::{self, Cursor, CustomEvent},
-};
-use base::message_proto::{key_event, ControlKey, KeyEvent, KeyboardMode, MouseEvent};
+use super::connection::Sender;
+use crate::input::*;
+use base::message_proto::{key_event, ControlKey, KeyEvent, KeyboardMode, Message, MouseEvent};
 use dispatch::Queue;
+use hbb_common::tokio::time::Instant;
+use std::{
+    sync::{Arc, OnceLock},
+    time::Duration,
+};
+
+static CURSORS: [OnceLock<Arc<Message>>; 2] = [OnceLock::new(), OnceLock::new()];
+
+fn send_shape(text: bool, tx: &Sender) {
+    let slot = &CURSORS[text as usize];
+    if slot.get().is_none() {
+        let Ok(mut image) = crate::platform::macos::independent_cursor_data(text) else {
+            return;
+        };
+        image.id = crate::cursor_content_id(
+            image.width,
+            image.height,
+            image.hotx,
+            image.hoty,
+            &image.colors,
+        );
+        image.colors = hbb_common::compress::compress(&image.colors).into();
+        let mut msg = Message::new();
+        msg.set_cursor_data(image);
+        let _ = slot.set(Arc::new(msg));
+    }
+    if let Some(msg) = slot.get() {
+        let _ = tx.send((Instant::now(), msg.clone()));
+    }
+}
+
+pub(super) fn is_controller_shape(msg: &Arc<Message>) -> bool {
+    CURSORS
+        .iter()
+        .filter_map(OnceLock::get)
+        .any(|shape| Arc::ptr_eq(shape, msg))
+}
+
+pub(super) fn cursor_message(id: u64) -> Option<Arc<Message>> {
+    CURSORS
+        .iter()
+        .filter_map(OnceLock::get)
+        .find(|shape| shape.cursor_data().id == id)
+        .cloned()
+}
+
 use hbb_common::protobuf::EnumOrUnknown;
 
 extern "C" {
+    fn rd_independent_queue_hover(conn: i32) -> bool;
+    fn rd_independent_take_shape(conn: i32) -> i32;
+    fn rd_independent_input_permission() -> bool;
     fn rd_independent_mouse_available() -> bool;
+    fn rd_independent_cursor_start(conn: i32, name: *const u8, length: usize, color: u32);
     fn rd_independent_mouse_move(
         conn: i32,
         x: i32,
@@ -25,16 +73,19 @@ extern "C" {
     fn rd_independent_keycode(conn: i32, code: u16, down: bool, flags: u64) -> bool;
 }
 
+pub(super) fn has_input_permission() -> bool {
+    unsafe { rd_independent_input_permission() }
+}
+
 pub(super) fn available() -> bool {
     unsafe { rd_independent_mouse_available() }
 }
 
-fn overlay_key(conn: i32) -> String {
-    format!("{conn}-independent-cursor")
-}
-
-pub(super) fn start(conn: i32) {
-    Queue::main().exec_async(move || whiteboard::register_whiteboard(overlay_key(conn)));
+pub(super) fn start(conn: i32, name: String, color: u32) {
+    let label: String = name.chars().take(48).filter(|c| !c.is_control()).collect();
+    Queue::main().exec_async(move || unsafe {
+        rd_independent_cursor_start(conn, label.as_ptr(), label.len(), color);
+    });
 }
 
 fn quartz_flags(modifiers: &[EnumOrUnknown<ControlKey>]) -> u64 {
@@ -55,7 +106,7 @@ fn quartz_flags(modifiers: &[EnumOrUnknown<ControlKey>]) -> u64 {
         })
 }
 
-pub(super) fn handle(event: MouseEvent, conn: i32, name: String, color: u32) {
+pub(super) fn handle(event: MouseEvent, conn: i32, tx: Sender) {
     Queue::main().exec_async(move || {
         let kind = event.mask & MOUSE_TYPE_MASK;
         let flags = quartz_flags(&event.modifiers);
@@ -68,20 +119,7 @@ pub(super) fn handle(event: MouseEvent, conn: i32, name: String, color: u32) {
                     (event.x, event.y)
                 };
                 let (mut px, mut py) = (0, 0);
-                if unsafe {
-                    rd_independent_mouse_move(conn, x, y, relative, flags, &mut px, &mut py)
-                } {
-                    whiteboard::update_whiteboard(
-                        overlay_key(conn),
-                        CustomEvent::Cursor(Cursor {
-                            x: px as f32,
-                            y: py as f32,
-                            argb: color,
-                            text: name,
-                            btns: 0,
-                        }),
-                    );
-                }
+                unsafe { rd_independent_mouse_move(conn, x, y, relative, flags, &mut px, &mut py) };
             }
             MOUSE_TYPE_DOWN | MOUSE_TYPE_UP => {
                 let button = match event.mask >> 3 {
@@ -119,6 +157,25 @@ pub(super) fn handle(event: MouseEvent, conn: i32, name: String, color: u32) {
             }
             _ => {}
         }
+        if matches!(
+            kind,
+            MOUSE_TYPE_MOVE | MOUSE_TYPE_MOVE_RELATIVE | MOUSE_TYPE_DOWN | MOUSE_TYPE_UP
+        ) && unsafe { rd_independent_queue_hover(conn) }
+        {
+            Queue::main().exec_after(Duration::from_millis(45), move || {
+                let shape = unsafe { rd_independent_take_shape(conn) };
+                if shape == -2 {
+                    Queue::main().exec_after(Duration::from_millis(120), move || {
+                        let retry = unsafe { rd_independent_take_shape(conn) };
+                        if retry >= 0 {
+                            send_shape(retry == 1, &tx);
+                        }
+                    });
+                } else if shape >= 0 {
+                    send_shape(shape == 1, &tx);
+                }
+            });
+        }
     });
 }
 
@@ -155,6 +212,10 @@ pub(super) fn key(event: KeyEvent, conn: i32, clipboard: bool) -> bool {
             Some(Union::ControlKey(key)) => match key.enum_value() {
                 Ok(ControlKey::Space) => return !down || text(" "),
                 Ok(ControlKey::Return | ControlKey::NumpadEnter) => 0x24,
+                Ok(ControlKey::LeftArrow) => 0x7b,
+                Ok(ControlKey::RightArrow) => 0x7c,
+                Ok(ControlKey::Home) => 0x73,
+                Ok(ControlKey::End) => 0x77,
                 Ok(ControlKey::Backspace) => 0x33,
                 Ok(ControlKey::Delete) => 0x75,
                 Ok(ControlKey::Shift) => 0x38,
@@ -178,8 +239,5 @@ pub(super) fn key(event: KeyEvent, conn: i32, clipboard: bool) -> bool {
 }
 
 pub(super) fn reset(conn: i32) {
-    Queue::main().exec_async(move || {
-        unsafe { rd_independent_mouse_reset(conn) };
-        whiteboard::unregister_whiteboard(overlay_key(conn));
-    });
+    Queue::main().exec_async(move || unsafe { rd_independent_mouse_reset(conn) });
 }

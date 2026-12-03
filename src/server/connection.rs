@@ -259,6 +259,8 @@ struct InputMouse {
 
 enum MessageInput {
     #[cfg(target_os = "macos")]
+    StartIndependentMouse(i32, String, u32),
+    #[cfg(target_os = "macos")]
     ResetIndependentMouse,
     #[cfg(target_os = "macos")]
     IndependentKey(KeyEvent, i32, bool),
@@ -1148,6 +1150,10 @@ impl Connection {
                             #[cfg(target_os = "macos")]
                             conn.retina.set_displays(&_pi.displays);
                         }
+                        #[cfg(target_os = "macos")]
+                        Some(message::Union::CursorData(_) | message::Union::CursorId(_))
+                            if conn.independent_mouse && conn.peer_keyboard_enabled()
+                                && !independent_mouse::is_controller_shape(&msg) => continue,
                         Some(message::Union::CursorPosition(pos)) => {
                             // A stock controller interprets a system cursor update as losing mouse control.
                             #[cfg(target_os = "macos")]
@@ -1320,6 +1326,23 @@ impl Connection {
             match receiver.recv_timeout(std::time::Duration::from_millis(500)) {
                 Ok(v) => match v {
                     #[cfg(target_os = "macos")]
+                    MessageInput::StartIndependentMouse(id, name, color) => {
+                        if independent_conn.is_none() {
+                            independent_conn = Some(id);
+                            independent_mouse::start(id, name, color);
+                        }
+                        if !independent_mouse::has_input_permission() {
+                            let mut msg = Message::new();
+                            msg.set_message_box(MessageBox {
+                                msgtype: "nook-nocancel-hasclose".into(),
+                                title: "Independent input".into(),
+                                text: "Allow RustDesk in the Mac’s Privacy & Security → Accessibility settings to click and type.".into(),
+                                ..Default::default()
+                            });
+                            let _ = tx.send((Instant::now(), Arc::new(msg)));
+                        }
+                    }
+                    #[cfg(target_os = "macos")]
                     MessageInput::ResetIndependentMouse => {
                         if let Some(id) = independent_conn.take() {
                             independent_mouse::reset(id);
@@ -1347,14 +1370,9 @@ impl Connection {
                             let id = mouse_input.conn_id;
                             if independent_conn.is_none() {
                                 independent_conn = Some(id);
-                                independent_mouse::start(id);
+                                independent_mouse::start(id, mouse_input.username, mouse_input.argb);
                             }
-                            independent_mouse::handle(
-                                mouse_input.msg,
-                                id,
-                                mouse_input.username,
-                                mouse_input.argb,
-                            );
+                            independent_mouse::handle(mouse_input.msg, id, tx.clone());
                             continue;
                         }
                         handle_mouse(
@@ -2418,6 +2436,11 @@ impl Connection {
         let is_remote = self.is_remote();
         if is_remote && !self.services_subed {
             self.services_subed = true;
+            #[cfg(target_os = "macos")]
+            if self.independent_mouse && self.peer_keyboard_enabled() {
+                let _ = self.tx_input.send(MessageInput::StartIndependentMouse(
+                    self.inner.id(), self.lr.my_name.clone(), self.peer_argb));
+            }
             if let Some(s) = self.server.upgrade() {
                 let mut noperms = Vec::new();
                 if !self.peer_keyboard_enabled() && !self.show_remote_cursor {
@@ -4267,7 +4290,15 @@ impl Connection {
                         if self.is_remote()
                             && (self.peer_keyboard_enabled() || self.show_remote_cursor)
                         {
-                            if let Some(msg) = input_service::cursor_data_message(id) {
+                            #[cfg(target_os = "macos")]
+                            let shape = if self.independent_mouse && self.peer_keyboard_enabled() {
+                                independent_mouse::cursor_message(id)
+                            } else {
+                                input_service::cursor_data_message(id)
+                            };
+                            #[cfg(not(target_os = "macos"))]
+                            let shape = input_service::cursor_data_message(id);
+                            if let Some(msg) = shape {
                                 self.send((*msg).clone()).await;
                             }
                         }

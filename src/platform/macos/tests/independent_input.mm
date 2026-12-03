@@ -1,14 +1,17 @@
 // Run in an unlocked graphical session with Accessibility permission.
-// Run the resulting binary with --windows and --clipboard for the additional checks.
+// Run the resulting binary with --windows, --clipboard and --cursor for the additional checks.
 // xcrun clang++ -std=c++17 -fobjc-arc -framework AppKit -framework Carbon -framework ApplicationServices \
 //   src/platform/macos/{independent_mouse.mm,tests/independent_input.mm} -o /tmp/rd-input-test && /tmp/rd-input-test
 #import <AppKit/AppKit.h>
 #import <ApplicationServices/ApplicationServices.h>
+#include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstdio>
 #include <unistd.h>
 
 extern "C" {
+void rd_independent_cursor_start(int, const uint8_t *, size_t, uint32_t);
 bool rd_independent_mouse_move(int, int, int, bool, uint64_t, int *, int *);
 bool rd_independent_mouse_button(int, unsigned, bool, uint64_t);
 bool rd_independent_text(int, const uint8_t *, size_t, uint64_t);
@@ -61,6 +64,69 @@ static void fixture() {
 }
 
 struct Target { long window; int x, y; };
+
+// Inspect only windows owned by this test process. No screen capture or user input is required.
+static NSWindow *cursorAt(CGPoint point) {
+    CGFloat top = NSMaxY(NSScreen.screens.firstObject.frame);
+    for (NSWindow *w in NSApp.windows) {
+        if (w.visible && w.ignoresMouseEvents && !w.canBecomeKeyWindow
+            && NSWidth(w.frame) < 180 && NSHeight(w.frame) < 50
+            && std::abs(NSMinX(w.frame) - (point.x - 2)) < 1
+            && std::abs(NSMaxY(w.frame) - (top - point.y + 2)) < 1) return w;
+    }
+    return nil;
+}
+
+static bool visibleArrow(NSWindow *w, bool red) {
+    NSView *v = w.contentView;
+    NSBitmapImageRep *rep = [v bitmapImageRepForCachingDisplayInRect:v.bounds];
+    if (!rep) return false;
+    [v cacheDisplayInRect:v.bounds toBitmapImageRep:rep];
+    const NSInteger arrowWidth = std::min<NSInteger>(rep.pixelsWide, 18 * rep.pixelsWide / NSWidth(v.bounds));
+    int color = 0, dark = 0, light = 0;
+    for (NSInteger x = 0; x < arrowWidth; ++x) {
+        for (NSInteger y = 0; y < rep.pixelsHigh; ++y) {
+            NSColor *c = [[rep colorAtX:x y:y] colorUsingColorSpace:NSColorSpace.sRGBColorSpace];
+            if (c.alphaComponent < 0.8) continue;
+            if (red ? c.redComponent > c.blueComponent + 0.25 : c.blueComponent > c.redComponent + 0.25) ++color;
+            if (MAX(c.redComponent, MAX(c.greenComponent, c.blueComponent)) < 0.25) ++dark;
+            if (MIN(c.redComponent, MIN(c.greenComponent, c.blueComponent)) > 0.8) ++light;
+        }
+    }
+    return color > 5 && dark > 3 && light > 3;
+}
+
+static bool checkCursorWindows() {
+    NSApplication *app = NSApplication.sharedApplication;
+    [app setActivationPolicy:NSApplicationActivationPolicyAccessory];
+    [app finishLaunching];
+    NSArray<NSScreen *> *screens = NSScreen.screens;
+    if (!screens.count) return false;
+    const CGFloat top = NSMaxY(screens.firstObject.frame);
+    auto point = [top](NSScreen *s, int offset) {
+        return CGPointMake(round(NSMinX(s.frame) + offset), round(top - NSMinY(s.frame) - 80));
+    };
+    const CGPoint first = point(screens.firstObject, 65), second = point(screens.lastObject, 210);
+    const CGPoint moved = point(screens.lastObject, 75);
+    auto place = [](int id, CGPoint p) {
+        int x = 0, y = 0;
+        return rd_independent_mouse_move(id, p.x, p.y, false, 0, &x, &y);
+    };
+    NSWindow *key = app.keyWindow;
+    rd_independent_cursor_start(1, (const uint8_t *)"Test A", 6, 0xffe13939);
+    rd_independent_cursor_start(2, (const uint8_t *)"Test B", 6, 0xff226add);
+    bool ok = place(1, first) && place(2, second);
+    NSWindow *a = cursorAt(first), *b = cursorAt(second);
+    ok &= a && b && a != b && visibleArrow(a, true) && visibleArrow(b, false);
+    ok &= place(1, moved) && cursorAt(moved) == a && cursorAt(second) == b && !cursorAt(first);
+    rd_independent_mouse_reset(1);
+    ok &= !a.visible && b.visible && app.keyWindow == key;
+    rd_independent_mouse_reset(2);
+    ok &= !b.visible;
+    printf("Two colored pointers, contrast, movement across %lu display(s), focus and cleanup: %s\n",
+           (unsigned long)screens.count, ok ? "passed" : "failed");
+    return ok;
+}
 
 static bool move(const Target &t, int id, int dx) {
     NSPoint point = NSMakePoint(t.x + dx, NSMaxY(NSScreen.screens.firstObject.frame) - t.y);
@@ -129,6 +195,7 @@ int main(int argc, char **argv) {
     @autoreleasepool {
         setbuf(stdout, nullptr);
         if (argc == 2 && !strcmp(argv[1], "--fixture")) { fixture(); return 0; }
+        if (argc == 2 && !strcmp(argv[1], "--cursor")) return checkCursorWindows() ? 0 : 1;
         if (!AXIsProcessTrusted() || !CGPreflightPostEventAccess()) {
             fprintf(stderr, "Needs an unlocked Mac graphical session with Accessibility permission.\n");
             return 2;
